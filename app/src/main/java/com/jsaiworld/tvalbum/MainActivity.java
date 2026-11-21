@@ -226,12 +226,40 @@ public class MainActivity extends Activity {
         startActivity(new Intent(MainActivity.this, ViewerActivity.class));
     }
 
-    /** 重画可见格子（高亮跟着 selectedPos 走）并把它滚进视野 */
+    /**
+     * 重画可见格子（高亮跟着 selectedPos 走）并保证它可见。
+     *
+     * 注意不能用 grid.setSelection()：GridView 的 setSelection 会走 LAYOUT_SPECIFIC 模式，
+     * 把选中项直接顶到列表顶部 —— 结果是每按一次上下键整屏就被拉回顶部，光标永远停在第一行。
+     * 这里改成"已经在窗口里就一动不动，只有滚出边界才滚"，才像正常的遥控器光标。
+     */
     private void refreshSelection() {
         adapter.notifyDataSetChanged();
-        grid.setSelection(selectedPos);
+        ensureVisible(selectedPos);
         updatePager();
-        // setSelection 只保证可见，翻页后会露出上一行的半截；这里补一次对齐，让选中行贴住顶部
+    }
+
+    /**
+     * 光标已经可见就什么都不做；超出上下边界时才滚。
+     * 滚动按整行对齐：向下时让目标行成为窗口最后一行，向上时让它成为第一行，
+     * 这样窗口里始终是完整的整行，不会滚出"半截行"。
+     */
+    private void ensureVisible(int pos) {
+        if (Photos.view.isEmpty()) return;
+        int first = grid.getFirstVisiblePosition();
+        int last = grid.getLastVisiblePosition();
+        if (pos >= first && pos <= last) return;
+
+        int rows = Math.max(1, (last - first + 1) / gridCols);
+        int row = pos / gridCols;
+        int targetRow = (pos > last) ? Math.max(0, row - rows + 1) : row;
+        grid.smoothScrollToPositionFromTop(targetRow * gridCols, 0, 0);
+    }
+
+    /** 翻页专用：整屏翻过去后把首页那行精确顶到网格顶部 */
+    private void refreshSelectionTop() {
+        adapter.notifyDataSetChanged();
+        updatePager();
         grid.removeCallbacks(alignRow);
         grid.post(alignRow);
     }
@@ -267,7 +295,7 @@ public class MainActivity extends Activity {
         if (dir > 0 && (page + 1) * ps >= n) return;
         selectedPos = (page + dir) * ps;
         if (selectedPos >= n) selectedPos = ((n - 1) / ps) * ps;
-        refreshSelection();
+        refreshSelectionTop();
     }
 
     /** 首页时"上页"变暗、末页时"下页"变暗 */
@@ -645,6 +673,8 @@ public class MainActivity extends Activity {
                 + " · 网格改为手机相册式密排：不显示文件名、图块铺满格子、间距收紧\n"
                 + " · 网格密度可调：密（8列）/ 中（7列）/ 疏（5列）\n"
                 + " · 右侧上下页按钮改窄，少占屏幕\n"
+                + " · 修复光标只能停在第一行：现在网格是个大窗口，光标可自由上下移动，\n"
+                + "   到边缘才整行滚动\n"
                 + "2.1.0\n"
                 + " · 图标放大，电视桌面更醒目\n"
                 + " · 网格去掉横/竖角标\n"
