@@ -57,6 +57,21 @@ public class MainActivity extends Activity {
     private boolean loaded = false;
     /** 网格当前是否持有焦点：只有持有时才画橙色选中框 */
     private boolean gridFocused = true;
+    /** 悬浮提示（"已到顶"），短暂显示后淡出 */
+    private TextView hint;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable hideHint = new Runnable() {
+        @Override
+        public void run() {
+            if (hint == null) return;
+            hint.animate().alpha(0f).setDuration(200).withEndAction(new Runnable() {
+                @Override
+                public void run() {
+                    if (hint != null) hint.setVisibility(View.GONE);
+                }
+            }).start();
+        }
+    };
 
     /** 唯一的选中位置（可见格子里只有它高亮），OK 键也只认它 */
     private int selectedPos = 0;
@@ -145,7 +160,8 @@ public class MainActivity extends Activity {
             public void onFocusChange(View v, boolean has) {
                 if (gridFocused == has) return;
                 gridFocused = has;
-                adapter.notifyDataSetChanged();
+                // 只改可见格子的描边，绝不 notifyDataSetChanged（那会让 GridView 重排、跳回顶部）
+                paintHighlight();
             }
         });
 
@@ -197,10 +213,23 @@ public class MainActivity extends Activity {
         root.addView(bar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        setContentView(root);
+        // ---- 外层容器：内容 + 悬浮提示（"已到顶"/"已到底"）----
+        FrameLayout shell = new FrameLayout(this);
+        shell.addView(root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        hint = UI.pill(this, "", 16, 0xFF000000, UI.ACCENT, dp(26), dp(11));
+        hint.setVisibility(View.GONE);
+        hint.setAlpha(0f);
+        hint.setTranslationZ(dp(20));
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        hlp.gravity = Gravity.CENTER;
+        shell.addView(hint, hlp);
+
+        setContentView(shell);
         reload();
     }
-
     private String versionName() {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
@@ -226,91 +255,139 @@ public class MainActivity extends Activity {
         startActivity(new Intent(MainActivity.this, ViewerActivity.class));
     }
 
-    /**
-     * 重画可见格子（高亮跟着 selectedPos 走）并保证它可见。
-     *
-     * 注意不能用 grid.setSelection()：GridView 的 setSelection 会走 LAYOUT_SPECIFIC 模式，
-     * 把选中项直接顶到列表顶部 —— 结果是每按一次上下键整屏就被拉回顶部，光标永远停在第一行。
-     * 这里改成"已经在窗口里就一动不动，只有滚出边界才滚"，才像正常的遥控器光标。
-     */
+    // =================================================================
+    // 光标移动 —— 只有 selectedPos 是权威来源
+    //
+    // 「一跳出屏幕就乱跳」的两层根因（v2.2.1 修复）：
+    //  1) 以前每按一次方向键都调 adapter.notifyDataSetChanged() 来重画高亮。
+    //     数据变更会让 GridView 走 handleDataChanged，把内容同步回它自己的
+    //     内部选中位置（我们从不把方向键交出去，它一直是 0），于是
+    //     「重排回顶部」和「我们要往下滚」每帧互相拉扯 —— 结果就是乱跳。
+    //     → 现在高亮只遍历可见子 View 直接改描边，一次布局都不触发。
+    //  2) 滚动本身是相对的、会漂移：smoothScrollToPositionFromTop 异步（布局前读到旧值），
+    //     scrollListBy(像素) 实测会「只滚一半」（目标 231px 只走 117px），
+    //     残余偏移越积越歪。→ 现在一律用 setSelectionFromTop 按【行号】绝对定位，
+    //     不依赖上一帧状态，不可能累积误差，偶发不同步也会自愈。
+    // =================================================================
+
+    /** 只重画可见格子的选中框，不触发任何重新布局 */
+    private void paintHighlight() {
+        for (int i = 0; i < grid.getChildCount(); i++) {
+            View c = grid.getChildAt(i);
+            Object tag = c.getTag();
+            if (tag instanceof ViewHolder) {
+                setHighlighted(c, gridFocused && ((ViewHolder) tag).pos == selectedPos);
+            }
+        }
+    }
+
     private void refreshSelection() {
-        adapter.notifyDataSetChanged();
         ensureVisible(selectedPos);
-        updatePager();
+        paintHighlight();
+        // 滚动是异步的（要等一次 layout）：布局完成后再校一次，
+        // 连按方向键时也能保证光标最终一定在窗口里
+        grid.removeCallbacks(reconcile);
+        grid.post(reconcile);
     }
 
-    /**
-     * 光标已经可见就什么都不做；超出上下边界时才滚。
-     * 滚动按整行对齐：向下时让目标行成为窗口最后一行，向上时让它成为第一行，
-     * 这样窗口里始终是完整的整行，不会滚出"半截行"。
-     */
-    private void ensureVisible(int pos) {
-        if (Photos.view.isEmpty()) return;
-        int first = grid.getFirstVisiblePosition();
-        int last = grid.getLastVisiblePosition();
-        if (pos >= first && pos <= last) return;
-
-        int rows = Math.max(1, (last - first + 1) / gridCols);
-        int row = pos / gridCols;
-        int targetRow = (pos > last) ? Math.max(0, row - rows + 1) : row;
-        grid.smoothScrollToPositionFromTop(targetRow * gridCols, 0, 0);
-    }
-
-    /** 翻页专用：整屏翻过去后把首页那行精确顶到网格顶部 */
-    private void refreshSelectionTop() {
-        adapter.notifyDataSetChanged();
-        updatePager();
-        grid.removeCallbacks(alignRow);
-        grid.post(alignRow);
-    }
-
-    /** 把选中行精确顶到网格顶部（无动画，连按翻页也稳） */
-    private final Runnable alignRow = new Runnable() {
+    /** 布局后的兜底校正：光标如果还在窗口外，再滚一次 */
+    private final Runnable reconcile = new Runnable() {
         @Override
         public void run() {
-            if (Photos.view.isEmpty() || selectedPos >= Photos.view.size()) return;
-            grid.smoothScrollToPositionFromTop(selectedPos, 0, 0);
+            if (Photos.view.isEmpty()) return;
+            int first = grid.getFirstVisiblePosition();
+            int last = grid.getLastVisiblePosition();
+            if (first < 0 || last < 0) return;
+            if (selectedPos < first || selectedPos > last) ensureVisible(selectedPos);
+            paintHighlight();
         }
     };
+
+    /** 当前窗口横跨几行（用真实可见项算，不猜屏幕高度） */
+    private int windowRows() {
+        int first = grid.getFirstVisiblePosition();
+        int last = grid.getLastVisiblePosition();
+        if (first < 0 || last < 0) return 1;
+        return Math.max(1, (last / gridCols) - (first / gridCols) + 1);
+    }
+
+    /** 把第 topRow 行精确顶到网格顶部（绝对定位，不累积误差） */
+    private void scrollToTopRow(int topRow) {
+        int n = Photos.view.size();
+        if (n == 0) return;
+        int maxRow = (n - 1) / gridCols;
+        int r = Math.max(0, Math.min(topRow, maxRow));
+        grid.setSelectionFromTop(r * gridCols, 0);
+    }
+
+    /**
+     * 光标在窗口内就一动不动；越界时只滚「刚好让它露出来的最少行数」。
+     *
+     * 之前这里有两代写法都不稳：
+     *  · smoothScrollToPositionFromTop —— 异步，布局前读到的可见范围是旧值，增量随机漂移；
+     *  · scrollListBy(像素) —— 本该同步，实测有时只走了一半（滚 117 而目标 231），
+     *    残下的偏移会越积越歪，表现出来就是"一跳出屏幕就乱跳"。
+     * 现在一律用 setSelectionFromTop 按【行号】绝对定位：目标行 = 当前首行 + 需要滚的行数，
+     * 每次都是绝对量，不依赖上一帧状态，因此不可能累积误差，出问题也会自愈。
+     */
+    private void ensureVisible(int pos) {
+        int n = Photos.view.size();
+        if (n == 0 || pos < 0 || pos >= n) return;
+        if (grid.getChildCount() == 0) return;
+
+        int first = grid.getFirstVisiblePosition();
+        int last = grid.getLastVisiblePosition();
+        if (first < 0 || last < 0) return;
+        if (pos >= first && pos <= last) return;   // 在窗口内：不滚，光标自由移动
+
+        int topRow = first / gridCols;
+        int row = pos / gridCols;
+        int newTopRow = (pos > last)
+                ? topRow + (row - last / gridCols)     // 光标落到窗口最后一行
+                : row;                                 // 光标落到窗口第一行
+        if (newTopRow != topRow) scrollToTopRow(newTopRow);
+    }
 
     private int pagerWidthPx() {
         return dp(PAGER_W) + dp(PAGER_PAD);
     }
 
-    /** 一屏能放几张（取可见数量并对齐到整行） */
-    private int pageSize() {
-        int first = grid.getFirstVisiblePosition();
-        int last = grid.getLastVisiblePosition();
-        int visible = Math.max(gridCols, last - first + 1);
-        return Math.max(gridCols, (visible / gridCols) * gridCols);
-    }
-
-    /** 翻一页：整屏对齐；已经在首页/末页时不动 */
+    /**
+     * 翻一屏：窗口整体滚一屏，光标落在新窗口的第一行。
+     * 已经在首页/末页时不再变灰，只弹一个「已到顶 / 已到底」的提示。
+     */
     private void pageStep(int dir) {
         int n = Photos.view.size();
-        if (n == 0) return;
-        int ps = pageSize();
-        int page = selectedPos / ps;
-        if (dir < 0 && page == 0) return;
-        if (dir > 0 && (page + 1) * ps >= n) return;
-        selectedPos = (page + dir) * ps;
-        if (selectedPos >= n) selectedPos = ((n - 1) / ps) * ps;
-        refreshSelectionTop();
+        if (n == 0 || grid.getChildCount() == 0) return;
+
+        int rows = windowRows();
+        int maxRow = (n - 1) / gridCols;
+        int topRow = Math.max(0, grid.getFirstVisiblePosition()) / gridCols;
+        int lastTopRow = Math.max(0, maxRow - rows + 1);
+
+        if (dir < 0) {
+            if (topRow <= 0) { hint("已到顶"); return; }
+            topRow = Math.max(0, topRow - rows);
+        } else {
+            if (topRow >= lastTopRow) { hint("已到底"); return; }
+            topRow = Math.min(lastTopRow, topRow + rows);
+        }
+
+        scrollToTopRow(topRow);
+        selectedPos = Math.min(topRow * gridCols, n - 1);
+        grid.removeCallbacks(reconcile);
+        grid.post(reconcile);
     }
 
-    /** 首页时"上页"变暗、末页时"下页"变暗 */
-    private void updatePager() {
-        if (pageUp == null || pageDown == null) return;
-        int n = Photos.view.size();
-        if (n == 0) {
-            pageUp.setAlpha(0.3f);
-            pageDown.setAlpha(0.3f);
-            return;
-        }
-        int ps = pageSize();
-        int page = selectedPos / ps;
-        pageUp.setAlpha(page > 0 ? 1f : 0.3f);
-        pageDown.setAlpha((page + 1) * ps < n ? 1f : 0.3f);
+    /** 屏幕中部弹一个短提示，1.1 秒后淡出（不用 Toast：TV 上样式太丑） */
+    private void hint(String text) {
+        if (hint == null) return;
+        ui.removeCallbacks(hideHint);
+        hint.animate().cancel();
+        hint.setText(text);
+        hint.setVisibility(View.VISIBLE);
+        hint.setAlpha(1f);
+        ui.postDelayed(hideHint, 1100);
     }
 
     private TextView pagerButton(String arrow, String label) {
@@ -523,14 +600,17 @@ public class MainActivity extends Activity {
         selectedPos = 0;
         grid.setVisibility(View.VISIBLE);
         status.setText("共 " + Photos.view.size() + " 张");
-        refreshSelection();
+        // 这里是真的换数据：必须 notifyDataSetChanged，并且把网格拉回顶部
+        adapter.notifyDataSetChanged();
+        grid.setSelection(0);
         // 首帧还没布局时 requestFocus 会失败，焦点会被系统丢给翻页按钮 —— 布局后再抢一次
         grid.post(new Runnable() {
             @Override
             public void run() {
                 if (Photos.view.isEmpty()) return;
                 grid.requestFocus();
-                refreshSelection();
+                paintHighlight();
+                ensureVisible(selectedPos);
             }
         });
     }
@@ -659,7 +739,15 @@ public class MainActivity extends Activity {
         grid.setNumColumns(gridCols);
         if (loaded) {
             selectedPos = 0;
-            refreshSelection();
+            // 列数变了等于换了整套布局：重建视图并回到顶部
+            adapter.notifyDataSetChanged();
+            grid.setSelection(0);
+            grid.post(new Runnable() {
+                @Override
+                public void run() {
+                    paintHighlight();
+                }
+            });
         }
     }
 
@@ -667,6 +755,10 @@ public class MainActivity extends Activity {
         String msg = "版本  v" + versionName() + "\n"
                 + "照片来源  " + Photos.base + "\n\n"
                 + "变更记录\n"
+                + "2.2.1\n"
+                + " · 修复光标一跳出屏幕就乱跳：滚动改为按行号绝对定位，不再累积误差\n"
+                + " · 高亮不再触发整表重绘，光标在窗口内可自由上下左右移动\n"
+                + " · 上页/下页不再变灰，到顶到底时弹提示\n"
                 + "2.2.0\n"
                 + " · 电视桌面改用大横幅（banner），不再是桌面小图标\n"
                 + " · 中文名：大屏相册\n"
