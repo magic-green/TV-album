@@ -1,0 +1,29 @@
+# Gradle / Android 构建产物
+.gradle/
+build/
+app/build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# 服务端运行产物
+server/.cache/
+server/server.log
+server/server.pid
+server/svc-*.log
+__pycache__/
+*.pyc
+
+# 发布产物（走 GitHub Releases，不入仓库）
+dist/
+
+# 调试截图（真机验证时的临时产物）
+_tv/
+
+# 系统文件
+.DS_Store
+Thumbs.db

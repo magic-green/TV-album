@@ -1,0 +1,13 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.jsaiworld.tvalbum'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.jsaiworld.tvalbum'
+        minSdk 26
+        targetSdk 34
+        versionCode 10
+        versionName '2.2.0'
+    }
+    buildTypes.release.signingConfig signingConfigs.debug
+}

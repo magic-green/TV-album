@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 全局主题：沉浸式全屏 + 品牌化对话框 -->
+    <style name="TVAlbumTheme" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <item name="android:alertDialogTheme">@style/TVAlbumDialog</item>
+        <item name="android:dialogTheme">@style/TVAlbumDialog</item>
+    </style>
+
+    <style name="TVAlbumDialog" parent="@android:style/Theme.DeviceDefault.Dialog.Alert">
+        <item name="android:windowBackground">@color/panel</item>
+        <item name="android:background">@color/panel</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/dim</item>
+    </style>
+</resources>
