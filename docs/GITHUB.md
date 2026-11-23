@@ -4,25 +4,13 @@
 
 ## 1. 仓库名（Repository name）
 
-建议改名：
+**保持现有 `TV-album`，不要为了 SEO 改名。**
 
-```
-lan-tv-photo-browser
-```
+仓库名确实会影响 GitHub 搜索，但不是唯一因素；About、Topics 和 README 里的关键词更可控，也不需要承担改名代价：旧链接、外链、别人 clone 时的 remote URL、Issue / PR 引用、fork 关系都要跟着维护。GitHub 会对旧地址做重定向，但这不等于零成本。
 
-理由：英文短词、包含 LAN / TV / photo / browser 四个检索词，比 `TV-album` 更具体。GitHub 改名后旧地址会自动重定向到新地址，本地 remote URL 建议同步更新：
+`TV-album` 本身已经短、好记、与项目直接相关，继续用即可。英文长尾词放进 About 和 README；如果想在品牌层面出现 `LAN TV Photo Browser`，写在 README 标题里就够了，不需要动仓库名。
 
-```bash
-git -C C:/Users/jason/WorkBuddy/2026-08-05-20-48-53/tvphoto remote set-url github https://github.com/magic-green/lan-tv-photo-browser.git
-```
-
-Gitee 仓库名保持不变。
-
-改名后把 README 里的 Release 链接更新为新地址：
-
-```
-https://github.com/magic-green/lan-tv-photo-browser/releases
-```
+> `lan-tv-photo-browser` 只作为**将来新建仓库或彻底重做品牌时**的可选名字，不建议现在改。
 
 ## 2. About（仓库简介）
 
@@ -80,7 +68,7 @@ python
 
 ## 6. 校验清单
 
-- [ ] 仓库名包含 `lan` / `tv` / `photo` / `browser`
+- [ ] 仓库名保持 `TV-album`（不为了 SEO 改名）
 - [ ] About 同时有中英文长尾关键词
 - [ ] Topics 已加 15 个英文标签（中文不能加）
 - [ ] README 首屏有实景截图和 5 分钟快速开始
