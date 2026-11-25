@@ -11,9 +11,10 @@
     GET /f/<rel-path>        -> 原始文件 (按原扩展名给 Content-Type)
 
 环境变量:
-    PHOTO_ROOT   照片根目录, 默认 ~/Photos (Windows 为 用户目录\\Pictures)
+    PHOTO_ROOT   照片根目录, 默认 ~/Pictures (Windows 为 用户目录\\Pictures)
     PHOTO_BASE   索引里 "base" 字段的值, 默认自动探测本机局域网 IP
     PHOTO_PORT   监听端口, 默认 8898
+    PHOTO_SCAN_INTERVAL  目录自动刷新间隔秒数, 默认 30 (0 表示不自动刷新)
 """
 
 from __future__ import annotations
@@ -54,6 +55,12 @@ LOG_FILE = SCRIPT_DIR / "server.log"
 PID_FILE = SCRIPT_DIR / "server.pid"
 PORT = int(os.environ.get("PHOTO_PORT", "8898"))
 BIND_HOST = "0.0.0.0"
+
+# 目录自动刷新: 后台线程每 SCAN_INTERVAL 秒做一次纯 stat 扫描(不打开图片),
+# 文件集合/大小/mtime 有任何变化就重建索引。1589 张实测 0.39s, 开销可以忽略。
+SCAN_INTERVAL = float(os.environ.get("PHOTO_SCAN_INTERVAL", "30"))
+# index.json 请求距上次扫描超过这个秒数时, 顺手在后台补一次(不阻塞本次响应)
+SCAN_KICK_MIN = 5.0
 
 THUMB_MAX = 400
 THUMB_QUALITY = 72
@@ -104,9 +111,10 @@ def _setup_logging() -> None:
 class Item:
     """索引里的一条照片。"""
 
-    __slots__ = ("id", "name", "folder", "w", "h", "size", "rel")
+    __slots__ = ("id", "name", "folder", "w", "h", "size", "rel", "mtime")
 
-    def __init__(self, rel: str, name: str, folder: str, w: int, h: int, size: int):
+    def __init__(self, rel: str, name: str, folder: str, w: int, h: int,
+                 size: int, mtime: float = 0.0):
         self.rel = rel                      # 相对根目录, 正斜杠, 含扩展名
         self.id = rel.rsplit(".", 1)[0]      # 相对根目录, 正斜杠, 不含扩展名
         self.name = name                    # 文件名(含扩展名)
@@ -114,6 +122,12 @@ class Item:
         self.w = w
         self.h = h
         self.size = size
+        self.mtime = mtime                  # 文件修改时间(秒), 用于判断同名文件是否被换掉
+
+    @property
+    def rev(self) -> str:
+        """这一个文件的内容版本。同名覆盖会变, 客户端据此让图片缓存失效。"""
+        return "%d-%d" % (int(self.mtime), self.size)
 
     def to_json(self) -> dict:
         q = urllib.parse.quote(self.rel, safe="")
@@ -124,6 +138,7 @@ class Item:
             "w": self.w,
             "h": self.h,
             "size": self.size,
+            "rev": self.rev,
             "thumb": "/t/" + q,
             "preview": "/p/" + q,
             "zoom": "/z/" + q,
@@ -135,52 +150,145 @@ INDEX: list[Item] = []
 INDEX_BY_REL: dict[str, Item] = {}
 INDEX_READY = threading.Event()
 
+# 索引是一份整体替换的不可变快照: 重建时先算好新列表再一次性换引用,
+# 读侧拿锁取快照即可, 不会看到"半个索引"。
+INDEX_LOCK = threading.RLock()
+INDEX_BUILT_AT = 0.0        # 上次重建完成的时间戳
+INDEX_SIG = None            # 上次重建时的目录签名, None 表示还没建过
+INDEX_REV = ""              # 索引版本串, 给客户端做变更检测
+INDEX_BUILD_SEQ = 0         # 重建次数, 避免同一秒内两次重建拿到相同 rev
 
-def build_index() -> tuple[list[Item], list[str]]:
-    """扫描照片根目录, 构建索引。坏图用 w=0,h=0 兜底, 不中断整体构建。"""
-    items: list[Item] = []
-    folders: list[str] = []
+
+def scan_files() -> list[tuple[str, str, str, int, float]]:
+    """纯 stat 遍历照片根目录, 返回 [(rel, name, folder, size, mtime)]。
+
+    只取文件元信息, **不打开图片**, 因此比逐张读尺寸快一个数量级
+    (1589 张约 0.39s)。它同时用作"目录有没有变"的探针和重建的输入,
+    避免每次刷新都 walk 两遍。
+    """
     root = PHOTO_ROOT
+    out: list[tuple[str, str, str, int, float]] = []
     if not root.is_dir():
-        logger.error("照片根目录不存在: %s", root)
-        return items, folders
-
-    t0 = time.time()
-    bad = 0
+        return out
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
         if rel_dir == ".":
             rel_dir = ""
-        else:
-            if rel_dir not in folders:
-                folders.append(rel_dir)
-        for fn in sorted(filenames):
+        for fn in filenames:
             ext = os.path.splitext(fn)[1].lower()
             if ext not in IMAGE_EXTS:
                 continue
-            full = os.path.join(dirpath, fn)
-            rel = (rel_dir + "/" + fn) if rel_dir else fn
             try:
-                size = os.path.getsize(full)
+                st = os.stat(os.path.join(dirpath, fn))
             except OSError:
-                size = 0
-            w = h = 0
-            try:
-                with Image.open(full) as im:
-                    w, h = im.size
-            except Exception as exc:  # 单张坏图不能影响整体
-                bad += 1
-                logger.warning("读取尺寸失败 %s: %s", rel, exc)
-            items.append(Item(rel, fn, rel_dir, w, h, size))
+                continue
+            rel = (rel_dir + "/" + fn) if rel_dir else fn
+            out.append((rel, fn, rel_dir, st.st_size, st.st_mtime))
+    out.sort(key=lambda r: (r[2], r[1]))
+    return out
 
-    items.sort(key=lambda it: (it.folder, it.name))
-    folders.sort()
+
+def _signature(files: list[tuple[str, str, str, int, float]]) -> tuple:
+    """目录指纹: 文件集合 + 各自大小/mtime。改名、增删、覆盖都会变。"""
+    return (len(files), hash(frozenset((f[0], f[3], f[4]) for f in files)))
+
+
+def refresh_index(force: bool = False) -> bool:
+    """扫描目录, 有变化(或 force)才重建索引。返回是否真的重建了。
+
+    重建时对 size/mtime 都没变的文件直接复用旧索引里的宽高, 不再打开图片,
+    因此加几张新照片只会打开那几张, 不会让整个索引重建退化成上百秒。
+    """
+    global INDEX, FOLDERS, INDEX_BY_REL, INDEX_SIG, INDEX_BUILT_AT
+    global INDEX_REV, INDEX_BUILD_SEQ
+
+    t0 = time.time()
+    files = scan_files()
+    sig = _signature(files)
+
+    with INDEX_LOCK:
+        if not force and INDEX_SIG is not None and sig == INDEX_SIG:
+            return False
+        prev = INDEX_BY_REL
+        items: list[Item] = []
+        bad = 0
+        reused = 0
+        for rel, name, folder, size, mtime in files:
+            old = prev.get(rel)
+            if old is not None and old.size == size and old.mtime == mtime and old.w > 0:
+                w, h = old.w, old.h
+                reused += 1
+            else:
+                w = h = 0
+                try:
+                    with Image.open(PHOTO_ROOT / rel) as im:
+                        w, h = im.size
+                except Exception as exc:   # 单张坏图不能影响整体
+                    bad += 1
+                    logger.warning("读取尺寸失败 %s: %s", rel, exc)
+            items.append(Item(rel, name, folder, w, h, size, mtime))
+
+        # 一次性换引用: 读侧要么看到旧快照, 要么看到新快照
+        INDEX = items
+        FOLDERS = sorted({it.folder for it in items if it.folder})
+        INDEX_BY_REL = {it.rel: it for it in items}
+        INDEX_SIG = sig
+        INDEX_BUILT_AT = time.time()
+        INDEX_BUILD_SEQ += 1
+        INDEX_REV = "%d-%d-%.0f" % (len(items), INDEX_BUILD_SEQ, INDEX_BUILT_AT * 1000)
+
     logger.info(
-        "索引构建完成: %d 张, %d 个目录, 耗时 %.2fs%s",
-        len(items), len(folders), time.time() - t0, (f", %d 张尺寸异常" % bad) if bad else "",
+        "索引重建: %d 张, %d 个目录, 复用 %d 张尺寸, 耗时 %.2fs%s",
+        len(items), len(FOLDERS), reused, time.time() - t0,
+        (", %d 张尺寸异常" % bad) if bad else "",
     )
-    return items, folders
+    return True
+
+
+def _scan_loop() -> None:
+    """后台定时扫描: 保证 PC 上新加的照片最迟 SCAN_INTERVAL 秒后进入索引。"""
+    if SCAN_INTERVAL <= 0:
+        logger.info("自动刷新已关闭 (PHOTO_SCAN_INTERVAL<=0)")
+        return
+    while True:
+        time.sleep(SCAN_INTERVAL)
+        try:
+            refresh_index()
+        except Exception as exc:        # 扫描线程绝不能死
+            logger.exception("自动刷新索引失败: %s", exc)
+
+
+_kick_lock = threading.Lock()
+_kick_last = 0.0
+
+
+def kick_scan() -> None:
+    """距上次扫描超过 SCAN_KICK_MIN 就后台补一次(带节流, 不阻塞调用方)。
+
+    后台线程已经有 30 秒周期了, 这里只是兜底: 万一那个线程还没来得及跑,
+    用户一打开相册也能在几百毫秒内完成刷新。
+    """
+    global _kick_last
+    now = time.time()
+    with _kick_lock:
+        if now - _kick_last < SCAN_KICK_MIN:
+            return
+        _kick_last = now
+    threading.Thread(target=lambda: _safe_refresh(), name="scan-kick", daemon=True).start()
+
+
+def _safe_refresh() -> None:
+    try:
+        refresh_index()
+    except Exception as exc:
+        logger.exception("触发式刷新索引失败: %s", exc)
+
+
+def index_snapshot() -> tuple[list[Item], list[str], str]:
+    """取当前索引的一致快照 (items, folders, rev)。"""
+    with INDEX_LOCK:
+        return list(INDEX), list(FOLDERS), INDEX_REV
 
 
 # --------------------------------------------------------------------------
@@ -298,6 +406,21 @@ def cache_path(kind: str, rel: str) -> Path:
     return base / (rel.rsplit(".", 1)[0] + ".jpg")
 
 
+def cache_fresh(cp: Path, src: Path) -> bool:
+    """缓存文件是否仍然代表当前源文件。
+
+    缓存键是相对路径, 同名文件被覆盖后键不变, 所以必须比时间戳:
+    源图比缓存新就说明图换过了, 得重新生成, 否则电视端永远看到旧缩略图。
+    """
+    try:
+        st = cp.stat()
+        if st.st_size <= 0:
+            return False
+        return st.st_mtime >= src.stat().st_mtime
+    except OSError:
+        return False
+
+
 def _ensure_dirs() -> None:
     with _gen_lock:
         if False in _cache_ready:
@@ -340,22 +463,22 @@ def get_derived(rel: str, kind: str) -> bytes | None:
     """
     _ensure_dirs()
     cp = cache_path(kind, rel)
-    try:
-        if cp.is_file() and cp.stat().st_size > 0:
+    src = PHOTO_ROOT / rel
+    if cache_fresh(cp, src):
+        try:
             return cp.read_bytes()
-    except OSError:
-        pass
+        except OSError:
+            pass
 
     key = "%s|%s" % (kind, rel)
     with _item_lock(key):
         # 双重检查: 等锁期间可能已被别的线程生成好了
-        try:
-            if cp.is_file() and cp.stat().st_size > 0:
+        if cache_fresh(cp, src):
+            try:
                 return cp.read_bytes()
-        except OSError:
-            pass
+            except OSError:
+                pass
 
-        src = PHOTO_ROOT / rel
         data = render_derived(src, kind)
         if data is None:
             return None
@@ -385,7 +508,6 @@ def _warm_loop() -> None:
     全量扫描。否则电视端高频请求会把队列一直占满, 全量扫描永远推不到底。
     """
     _ensure_dirs()
-    total = len(INDEX)
     done = 0        # 全量扫描游标
     burst = 0       # 连续处理的队列项计数
     warmed = 0
@@ -397,6 +519,9 @@ def _warm_loop() -> None:
                 _warm_queued.discard(rel)
         except queue.Empty:
             pass
+
+        # INDEX 会被重建整体替换(张数会变), 每轮重新读长度, 避免越界
+        total = len(INDEX)
 
         if rel is None:
             # 队列空: 走全量扫描
@@ -489,10 +614,11 @@ class PhotoHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-    def _send_json(self, code: int, obj) -> None:
+    def _send_json(self, code: int, obj, extra: dict | None = None) -> None:
         body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self._send(code, body, "application/json; charset=utf-8",
-                   {"Cache-Control": "no-cache"})
+        headers = {"Cache-Control": "no-cache"}
+        headers.update(extra or {})
+        self._send(code, body, "application/json; charset=utf-8", headers)
 
     def _send_error_json(self, code: int, msg: str) -> None:
         self._send_json(code, {"error": msg, "code": code})
@@ -570,18 +696,34 @@ class PhotoHandler(BaseHTTPRequestHandler):
                 pass
 
     def _route(self) -> None:
-        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        path, _, query = self.path.partition("?")
+        path = path.split("#", 1)[0]
 
         if path == "/api/index.json":
-            self._handle_index()
+            self._handle_index(query)
+            return
+        if path == "/api/rescan":
+            # 强制立即扫描一次(有变化才重建), 用于电视端「刷新相册」
+            changed = refresh_index()
+            items, folders, rev = index_snapshot()
+            self._send_json(200, {"ok": True, "changed": changed, "total": len(items),
+                                  "folders": len(folders), "rev": rev,
+                                  "built_at": round(INDEX_BUILT_AT, 3)},
+                            {"Cache-Control": "no-store"})
             return
         if path in ("/", "/index.html"):
+            items, _, rev = index_snapshot()
             self._send_json(200, {"service": "photosrv", "index": "/api/index.json",
-                                  "total": len(INDEX), "base": BASE_URL})
+                                  "total": len(items), "base": BASE_URL, "rev": rev})
             return
         if path == "/api/health":
-            self._send_json(200, {"ok": True, "total": len(INDEX),
-                                  "index_ready": INDEX_READY.is_set()})
+            items, _, rev = index_snapshot()
+            self._send_json(200, {"ok": True, "total": len(items),
+                                  "index_ready": INDEX_READY.is_set(),
+                                  "rev": rev,
+                                  "built_at": round(INDEX_BUILT_AT, 3),
+                                  "scan_interval": SCAN_INTERVAL},
+                            {"Cache-Control": "no-store"})
             return
 
         for prefix, kind in (("/t/", "t"), ("/p/", "p"), ("/z/", "z"), ("/f/", "f")):
@@ -615,16 +757,29 @@ class PhotoHandler(BaseHTTPRequestHandler):
 
         self._send_error_json(404, "not found: %s" % path)
 
-    def _handle_index(self) -> None:
+    def _handle_index(self, query: str = "") -> None:
         if not INDEX_READY.is_set():
             INDEX_READY.wait(timeout=30)
+
+        # ?rescan=1: 同步扫一次再返回(电视端「刷新相册」用), 一次请求就拿到最新列表
+        rescan = "rescan=1" in query or "rescan=true" in query
+        if rescan:
+            refresh_index()
+        else:
+            kick_scan()   # 兜底: 后台线程没来得及跑时顺手补一次, 不阻塞本次响应
+
+        items, folders, rev = index_snapshot()
         payload = {
             "base": BASE_URL,
-            "total": len(INDEX),
-            "folders": FOLDERS,
-            "items": [it.to_json() for it in INDEX],
+            "total": len(items),
+            "rev": rev,
+            "built_at": round(INDEX_BUILT_AT, 3),
+            "folders": folders,
+            "items": [it.to_json() for it in items],
         }
-        self._send_json(200, payload)
+        # 索引必须每次真实回源: 客户端(和 Android HTTP 缓存)一旦缓存它就再也看不到新照片
+        self._send_json(200, payload, {"Cache-Control": "no-store, no-cache, must-revalidate",
+                                       "Pragma": "no-cache"})
 
     def log_message(self, fmt, *args):  # 接管默认访问日志
         logger.info("%s %s", self.address_string(), fmt % args)
@@ -686,8 +841,6 @@ def existing_pid() -> int | None:
 
 
 def main() -> None:
-    global INDEX, FOLDERS, INDEX_BY_REL
-
     _setup_logging()
     logger.info("=" * 60)
 
@@ -700,10 +853,11 @@ def main() -> None:
     logger.info("缓存目录=%s", CACHE_DIR)
 
     t0 = time.time()
-    INDEX, FOLDERS = build_index()
-    INDEX_BY_REL = {it.rel: it for it in INDEX}
+    refresh_index(force=True)
     INDEX_READY.set()
-    logger.info("索引就绪, 共 %d 张, 耗时 %.2fs", len(INDEX), time.time() - t0)
+    _, _, rev = index_snapshot()
+    logger.info("索引就绪, rev=%s, 共 %d 张, 耗时 %.2fs", rev, len(INDEX), time.time() - t0)
+    logger.info("目录自动刷新间隔 %.0fs", SCAN_INTERVAL)
     logger.info("base = %s", BASE_URL)
 
     write_pid()
@@ -712,6 +866,11 @@ def main() -> None:
     warm = threading.Thread(target=_warm_loop, name="warm", daemon=True)
     warm.start()
     logger.info("后台预热线程已启动")
+
+    # 后台定时扫描: PC 上新加/替换的照片会自动进索引, 不需要重启服务
+    scan = threading.Thread(target=_scan_loop, name="scan", daemon=True)
+    scan.start()
+    logger.info("索引自动刷新线程已启动")
 
     httpd = PhotoServer((BIND_HOST, PORT), PhotoHandler)
     httpd.daemon_threads = True

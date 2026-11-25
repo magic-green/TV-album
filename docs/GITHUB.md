@@ -50,10 +50,10 @@ python
 
 进入 Releases → Draft a new release：
 
-- Tag：`v2.2.1`
-- Title：`TV Album v2.2.1 — 局域网电视相册`
-- 描述：直接粘贴 [release-notes-v2.2.1.md](release-notes-v2.2.1.md)
-- 附件：`dist/TV-album-v2.2.1.apk`
+- Tag：`v2.3.0`
+- Title：`TV Album v2.3.0 — 局域网电视相册`
+- 描述：直接粘贴 [release-notes-v2.3.0.md](release-notes-v2.3.0.md)
+- 附件：`dist/TV-album-v2.3.0.apk`
 - SHA256：`71ac39c3323183b3593be4253ab4763edabe01a4f6feb2287a633be4140bbddd`
 
 ## 5. 置顶 FAQ Issue
@@ -73,5 +73,5 @@ python
 - [ ] Topics 已加 15 个英文标签（中文不能加）
 - [ ] README 首屏有实景截图和 5 分钟快速开始
 - [ ] README 覆盖：局域网、电视相册、文件夹映射、本地相册
-- [ ] Release 上传 `TV-album-v2.2.1.apk`
+- [ ] Release 上传 `TV-album-v2.3.0.apk`
 - [ ] FAQ Issue 已置顶

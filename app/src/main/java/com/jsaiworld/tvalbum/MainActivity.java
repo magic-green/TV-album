@@ -55,6 +55,10 @@ public class MainActivity extends Activity {
     private String current = "全部";
     private int cellW;
     private boolean loaded = false;
+    /** 正在拉索引：避免 onResume 和菜单刷新同时打出两个请求 */
+    private boolean refreshing = false;
+    /** 上一次拉索引的时间，用来抑制"刚拉过又拉一次" */
+    private long lastFetchAt = 0;
     /** 网格当前是否持有焦点：只有持有时才画橙色选中框 */
     private boolean gridFocused = true;
     /** 悬浮提示（"已到顶"），短暂显示后淡出 */
@@ -528,11 +532,15 @@ public class MainActivity extends Activity {
 
     private void reload() {
         loaded = false;
+        refreshing = true;
+        lastFetchAt = System.currentTimeMillis();
         status.setText("正在连接 …");
         grid.setVisibility(View.GONE);
-        Photos.fetchIndex(new Photos.Callback() {
+        Photos.fetchIndex(false, new Photos.Callback() {
             @Override
-            public void onDone(String err) {
+            public void onDone(String err, boolean changed) {
+                refreshing = false;
+                lastFetchAt = System.currentTimeMillis();
                 if (err != null) {
                     status.setText("连接失败：" + err + "   按 OK 重试");
                     grid.setVisibility(View.VISIBLE);
@@ -543,6 +551,79 @@ public class MainActivity extends Activity {
                 applyFilter("全部");
             }
         });
+    }
+
+    /**
+     * 静默刷新索引：不闪屏、不丢当前位置。
+     *
+     * 回到界面（onResume）和菜单「刷新相册」都走这里。服务端索引本身会自动更新，
+     * 这里负责把新列表拉过来；内容没变时什么都不做，所以反复进出看图页也不会
+     * 让网格跳回顶部。rescan=true 时让服务端先扫一遍目录，按了就能看到刚加的照片。
+     */
+    private void quietRefresh(final boolean rescan, final boolean showHint) {
+        if (refreshing || !loaded) return;
+        refreshing = true;
+        lastFetchAt = System.currentTimeMillis();
+        if (showHint) hint(rescan ? "正在扫描照片目录 …" : "正在刷新 …");
+        Photos.fetchIndex(rescan, new Photos.Callback() {
+            @Override
+            public void onDone(String err, boolean changed) {
+                refreshing = false;
+                lastFetchAt = System.currentTimeMillis();
+                if (err != null) {
+                    if (showHint) hint("刷新失败：" + err);
+                    return;
+                }
+                if (!changed) {
+                    if (showHint) hint("已是最新 · 共 " + Photos.all.size() + " 张");
+                    return;
+                }
+                applyDataChanged();
+                hint("相册已更新 · 共 " + Photos.all.size() + " 张");
+            }
+        });
+    }
+
+    /** 索引内容变了：重建当前目录的列表，尽量留在原来那张照片上 */
+    private void applyDataChanged() {
+        String keepId = (selectedPos >= 0 && selectedPos < Photos.view.size())
+                ? Photos.view.get(selectedPos).id : null;
+        rebuildView(current);
+        if (Photos.view.isEmpty() && !"全部".equals(current)) {
+            // 原来这个目录被删空了，退回"全部"
+            rebuildView("全部");
+        }
+        if (Photos.view.isEmpty()) {
+            // 一张都没有了（比如照片根目录被清空）：回退到空网格，别留着旧图
+            selectedPos = 0;
+            grid.setVisibility(View.VISIBLE);
+            status.setText("共 0 张");
+            adapter.notifyDataSetChanged();
+            return;
+        }
+        int idx = keepId == null ? -1 : indexOfId(Photos.view, keepId);
+        selectedPos = idx >= 0 ? idx : Math.min(selectedPos, Photos.view.size() - 1);
+        grid.setVisibility(View.VISIBLE);
+        status.setText("共 " + Photos.view.size() + " 张");
+        adapter.notifyDataSetChanged();
+        // notifyDataSetChanged 会让 GridView 先把内部选中位同步回 0，所以必须紧跟一次
+        // 按行号的绝对定位（见 ensureVisible 的说明），否则每次刷新都会跳回顶部
+        final int topRow = selectedPos / gridCols;
+        grid.setSelectionFromTop(topRow * gridCols, 0);
+        grid.post(new Runnable() {
+            @Override
+            public void run() {
+                grid.setSelectionFromTop(topRow * gridCols, 0);
+                paintHighlight();
+            }
+        });
+    }
+
+    private static int indexOfId(List<Photos.Item> list, String id) {
+        for (int i = 0; i < list.size(); i++) {
+            if (id.equals(list.get(i).id)) return i;
+        }
+        return -1;
     }
 
     /** 目录胶囊：选中=橙色淡底，聚焦=橙色描边，二者可叠加。 */
@@ -590,13 +671,18 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void applyFilter(String folder) {
+    /** 只按目录重建 Photos.view 和目录栏，不动选中位置与滚动（刷新复用） */
+    private void rebuildView(String folder) {
         current = folder;
         Photos.view.clear();
         for (Photos.Item it : Photos.all) {
             if ("全部".equals(folder) || folder.equals(it.folder)) Photos.view.add(it);
         }
         rebuildTabs(folder);
+    }
+
+    private void applyFilter(String folder) {
+        rebuildView(folder);
         selectedPos = 0;
         grid.setVisibility(View.VISIBLE);
         status.setText("共 " + Photos.view.size() + " 张");
@@ -613,6 +699,19 @@ public class MainActivity extends Activity {
                 ensureVisible(selectedPos);
             }
         });
+    }
+
+    /**
+     * 每次回到相册界面都把索引对一遍 —— 这是"PC 上新增照片电视看不到"的客户端一半解法。
+     * 以前只在 onCreate 拉一次，App 不重启就永远是那份旧列表。
+     * 5 秒内刚拉过就跳过：进出全屏看图会频繁触发 onResume。
+     */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (loaded && !refreshing && System.currentTimeMillis() - lastFetchAt > 5000) {
+            quietRefresh(false, false);
+        }
     }
 
     /** 兜底：窗口重新拿到焦点但没有任何 view 聚焦时，交回网格 */
@@ -663,12 +762,15 @@ public class MainActivity extends Activity {
 
     private void showMainMenu() {
         TvDialog.pick(this, getString(R.string.app_name) + "  v" + versionName(),
-                new String[]{"基本设置", "服务器设置", "关于 / 版本记录"}, -1,
+                new String[]{"刷新相册", "基本设置", "服务器设置", "关于 / 版本记录"}, -1,
                 new TvDialog.OnPick() {
                     @Override
                     public void onPick(int w) {
-                        if (w == 0) showSettingsDialog();
-                        else if (w == 1) showServerDialog();
+                        if (w == 0) {
+                            if (!loaded) reload();
+                            else quietRefresh(true, true);   // 让服务端先扫一遍目录
+                        } else if (w == 1) showSettingsDialog();
+                        else if (w == 2) showServerDialog();
                         else showAboutDialog();
                     }
                 });
@@ -755,6 +857,9 @@ public class MainActivity extends Activity {
         String msg = "版本  v" + versionName() + "\n"
                 + "照片来源  " + Photos.base + "\n\n"
                 + "变更记录\n"
+                + "2.3.0\n"
+                + " · 新增照片不再需要重启 App：回到相册界面会自动同步，菜单新增「刷新相册」\n"
+                + " · 索引不再走 HTTP 缓存，同名覆盖的照片也会显示新图\n"
                 + "2.2.1\n"
                 + " · 修复光标一跳出屏幕就乱跳：滚动改为按行号绝对定位，不再累积误差\n"
                 + " · 高亮不再触发整表重绘，光标在窗口内可自由上下左右移动\n"

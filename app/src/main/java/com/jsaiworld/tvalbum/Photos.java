@@ -28,6 +28,8 @@ public class Photos {
         public String id = "", name = "", folder = "", thumb = "", preview = "", zoom = "", full = "";
         public int w = 0, h = 0;
         public long size = 0;
+        /** 服务端给的内容版本（mtime-size）。同名文件被覆盖时它会变，用来让缓存失效。 */
+        public String rev = "";
     }
 
     public static final String DEF_BASE = "http://192.168.1.100:8898";
@@ -39,12 +41,20 @@ public class Photos {
     public static List<Item> view = new ArrayList<>();
     public static int viewIndex = 0;
 
-    public interface Callback { void onDone(String err); }
+    public interface Callback {
+        /**
+         * @param err     非 null 表示失败
+         * @param changed 索引内容是否与上一次不同（用来决定要不要重排网格）
+         */
+        void onDone(String err, boolean changed);
+    }
     /** 图片加载完成回调（ok=false 表示失败） */
     public interface LoadCallback { void onReady(boolean ok); }
 
     private static final ExecutorService pool = Executors.newFixedThreadPool(6);
     public static final Handler main = new Handler(Looper.getMainLooper());
+    /** 上一次成功加载的索引版本，用于判断"有没有变化"（省掉一次全表比对，也避免无谓重排） */
+    private static String lastRev = "";
 
     private static final LruCache<String, Bitmap> cache = new LruCache<String, Bitmap>(
             (int) (Runtime.getRuntime().maxMemory() / 1024 / 8)) {
@@ -55,21 +65,38 @@ public class Photos {
     };
 
     public static HttpURLConnection open(String url) throws Exception {
+        return open(url, true);
+    }
+
+    /**
+     * @param useCache 图片（缩略图/预览图）可以走 HTTP 缓存，服务端给的是 immutable；
+     *                 但**索引绝对不能缓存**，否则加了新照片也永远拿到旧列表。
+     */
+    public static HttpURLConnection open(String url, boolean useCache) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection(Proxy.NO_PROXY);
         c.setConnectTimeout(8000);
         c.setReadTimeout(40000);
-        c.setUseCaches(true);
+        c.setUseCaches(useCache);
+        if (!useCache) c.setRequestProperty("Cache-Control", "no-cache, no-store");
         c.connect();
         return c;
     }
 
-    /** 拉取索引 */
-    public static void fetchIndex(final Callback cb) {
+    /**
+     * 拉取索引。
+     *
+     * @param rescan true 时让服务端先扫一遍照片目录再返回（电视端「刷新相册」用），
+     *               一次请求就能拿到刚新增的照片，不用等后台扫描周期。
+     */
+    public static void fetchIndex(final boolean rescan, final Callback cb) {
         pool.execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    HttpURLConnection c = open(base + "/api/index.json");
+                    // 时间戳参数是双保险：个别系统的 HTTP 栈会无视 no-cache 复用旧响应
+                    String url = base + "/api/index.json?t=" + System.currentTimeMillis()
+                            + (rescan ? "&rescan=1" : "");
+                    HttpURLConnection c = open(url, false);
                     InputStream is = new BufferedInputStream(c.getInputStream());
                     ByteArrayOutputStream bo = new ByteArrayOutputStream();
                     byte[] buf = new byte[8192];
@@ -82,6 +109,7 @@ public class Photos {
                     JSONObject root = new JSONObject(new String(bo.toByteArray(), "UTF-8"));
                     final JSONArray fs = root.optJSONArray("folders");
                     final JSONArray its = root.optJSONArray("items");
+                    final String newRev = root.optString("rev", "");
                     final List<Item> parsed = new ArrayList<>();
                     final List<String> parsedFolders = new ArrayList<>();
                     if (fs != null) for (int i = 0; i < fs.length(); i++) parsedFolders.add(fs.optString(i));
@@ -100,11 +128,13 @@ public class Photos {
                                 it.w = o.optInt("w");
                                 it.h = o.optInt("h");
                                 it.size = o.optLong("size");
+                                it.rev = o.optString("rev", "");
                                 parsed.add(it);
                             } catch (Exception ignore) {
                             }
                         }
                     }
+                    final boolean changed = isDifferent(parsed, newRev);
                     main.post(new Runnable() {
                         @Override
                         public void run() {
@@ -112,7 +142,8 @@ public class Photos {
                             folders.addAll(parsedFolders);
                             all.clear();
                             all.addAll(parsed);
-                            cb.onDone(null);
+                            if (!newRev.isEmpty()) lastRev = newRev;
+                            cb.onDone(null, changed);
                         }
                     });
                 } catch (final Exception e) {
@@ -120,7 +151,7 @@ public class Photos {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            cb.onDone(fe);
+                            cb.onDone(fe, false);
                         }
                     });
                 }
@@ -128,9 +159,28 @@ public class Photos {
         });
     }
 
+    /** 新拉到的索引和内存里的那份是不是同一份内容 */
+    private static boolean isDifferent(List<Item> parsed, String newRev) {
+        if (all.isEmpty()) return !parsed.isEmpty();
+        if (parsed.size() != all.size()) return true;
+        if (!newRev.isEmpty() && newRev.equals(lastRev)) return false;   // 服务端说没变
+        // 服务端没给 rev（旧版本）或 rev 变了：逐条比对 id + 内容版本
+        for (int i = 0; i < parsed.size(); i++) {
+            Item a = all.get(i), b = parsed.get(i);
+            if (!a.id.equals(b.id)) return true;
+            if (!a.rev.equals(b.rev) || a.size != b.size) return true;
+        }
+        return false;
+    }
+
+    /** 图片缓存键：带上内容版本，同名文件被覆盖后旧缓存自动失配，不会显示旧图 */
+    private static String keyOf(String prefix, Item it) {
+        return prefix + ":" + it.id + "@" + (it.rev == null ? "" : it.rev);
+    }
+
     /** 网格缩略图 */
     public static void loadThumb(final ImageView iv, final Item it, final int target) {
-        final String key = "t:" + it.id;
+        final String key = keyOf("t", it);
         Bitmap hit = cache.get(key);
         if (hit != null) {
             iv.setImageBitmap(hit);
@@ -157,7 +207,7 @@ public class Photos {
     /** 全屏预览图（带回调：加载完成/失败都会回调一次） */
     public static void loadPreview(final ImageView iv, final Item it, final int target,
                                    final LoadCallback cb) {
-        final String key = "p:" + it.id;
+        final String key = keyOf("p", it);
         Bitmap hit = cache.get(key);
         if (hit != null) {
             iv.setImageBitmap(hit);
@@ -189,7 +239,7 @@ public class Photos {
     /** 后台预加载（网格邻项 / 全屏相邻图），不更新 UI */
     public static void preload(final Item it, final int target) {
         if (it == null) return;
-        final String key = "p:" + it.id;
+        final String key = keyOf("p", it);
         if (cache.get(key) != null) return;
         pool.execute(new Runnable() {
             @Override
@@ -202,7 +252,7 @@ public class Photos {
 
     /** 查询预览图是否已在内存缓存（用于跳过"加载中"提示） */
     public static boolean peekPreview(Item it, int target) {
-        return it != null && cache.get("p:" + it.id) != null;
+        return it != null && cache.get(keyOf("p", it)) != null;
     }
 
     /**
@@ -210,7 +260,7 @@ public class Photos {
      * 用单独的缓存键，且不做降采样（target 传 99999）——放大模式要的是原始像素。
      */
     public static void loadZoom(final ImageView iv, final Item it, final LoadCallback cb) {
-        final String key = "z:" + it.id;
+        final String key = keyOf("z", it);
         Bitmap hit = cache.get(key);
         if (hit != null) {
             iv.setImageBitmap(hit);
