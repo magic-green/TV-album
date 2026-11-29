@@ -27,3 +27,6 @@ _tv/
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# 本机照片服务的运行实例（缓存与日志，非源码）
+photosrv-live/
